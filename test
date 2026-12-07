@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# apim-rotate.sh - credential rotation helper for CVE-2026-139934 (APIM Classic)
+# Written for Azure Government; works in public Azure too.
+#
+# Usage:
+#   ./apim-rotate.sh <subscriptionId> <resourceGroup> <apimName> <command>
+#
+# Commands (run roughly in this order):
+#   inventory       List everything in APIM that holds or references a secret. Read-only.
+#   kv-refresh      Make APIM re-pull Key Vault-backed named values and certificates
+#                   (run after you've put new versions in Key Vault).
+#   subs-primary    Regenerate the PRIMARY key on every APIM subscription (incl. built-in "master").
+#                   Move callers to the secondary key first.
+#   subs-secondary  Regenerate the SECONDARY key on every subscription.
+#                   Move callers back to the new primary first.
+#   mgmt-keys       Regenerate the legacy direct management API keys and git access keys,
+#                   then offer to disable direct management API access.
+#   gateway-keys    Regenerate self-hosted gateway keys (existing gateway tokens stop working).
+#   set-nv <id>     Set a new value on an inline (non-Key Vault) secret named value. Reads from stdin.
+#
+# Requires: az CLI, logged in (az cloud set --name AzureUSGovernment && az login).
+set -euo pipefail
+
+API="2022-08-01"
+
+usage() { sed -n '2,24p' "$0"; exit 1; }
+[[ $# -ge 4 ]] || usage
+SUB="$1"; RG="$2"; SVC="$3"; CMD="$4"; ARG="${5:-}"
+BASE="/subscriptions/${SUB}/resourceGroups/${RG}/providers/Microsoft.ApiManagement/service/${SVC}"
+
+cloud="$(az cloud show --query name -o tsv)"
+[[ "$cloud" == "AzureUSGovernment" ]] || echo "NOTE: active cloud is '$cloud', not AzureUSGovernment." >&2
+
+url() { local p="$1" sep='?'; [[ "$p" == *\?* ]] && sep='&'; echo "${BASE}/${p}${sep}api-version=${API}"; }
+get()  { local p="$1"; shift; az rest --method get  --url "$(url "$p")" "$@"; }
+post() { local p="$1"; shift; az rest --method post --url "$(url "$p")" "$@"; }
+confirm() { read -r -p "$1 [y/N] " a; [[ "$a" == [yY] ]]; }
+hdr() { printf '\n== %s\n' "$1"; }
+
+sku="$(az rest --method get --url "$(url '')" --query sku.name -o tsv)"
+echo "APIM: $SVC  sku: $sku  cloud: $cloud"
+case "$sku" in
+  Developer|Basic|Standard|Premium) echo "Classic tier: IN SCOPE for CVE-2026-139934" ;;
+  *) echo "Tier '$sku' is listed as NOT affected. Rotation is optional." ;;
+esac
+
+case "$CMD" in
+inventory)
+  hdr "Subscriptions (keys to regenerate: subs-primary / subs-secondary)"
+  get subscriptions --query "value[].{id:name, name:properties.displayName, scope:properties.scope, state:properties.state}" -o table
+
+  hdr "Named values marked secret"
+  get namedValues --query "value[?properties.secret].{id:name, keyVault:properties.keyVault.secretIdentifier}" -o table
+  echo "(Named values NOT marked secret can still hold secrets. Review them too:)"
+  get namedValues --query "value[?!properties.secret].name" -o tsv | sed 's/^/  plain: /'
+
+  hdr "Key Vault references pinned to a version (won't pick up rotation)"
+  get namedValues --query "value[?properties.keyVault].[name, properties.keyVault.secretIdentifier]" -o tsv |
+    while read -r id kv; do
+      [[ "$kv" =~ /secrets/[^/]+/[0-9a-fA-F]{32}$ ]] && echo "  PINNED: $id -> $kv"
+    done || true
+
+  hdr "Backends with stored credentials (headers, query params, client certs, auth)"
+  get backends --query "value[?properties.credentials].{id:name, url:properties.url}" -o table
+
+  hdr "Certificates"
+  get certificates --query "value[].{id:name, subject:properties.subject, expires:properties.expirationDate, keyVault:properties.keyVault.secretIdentifier}" -o table
+
+  hdr "Developer portal identity providers (client secrets)"
+  get identityProviders --query "value[].{type:name, clientId:properties.clientId}" -o table || true
+
+  hdr "OAuth 2.0 authorization servers (client secrets)"
+  get authorizationServers --query "value[].{id:name, clientId:properties.clientId}" -o table || true
+
+  hdr "OpenID Connect providers (client secrets)"
+  get openidConnectProviders --query "value[].{id:name, clientId:properties.clientId}" -o table || true
+
+  hdr "Loggers (Event Hubs connection strings, App Insights keys)"
+  get loggers --query "value[].{id:name, type:properties.loggerType, managedIdentity:properties.credentials.identityClientId}" -o table || true
+
+  hdr "Self-hosted gateways (gateway-keys)"
+  get gateways --query "value[].name" -o tsv 2>/dev/null | sed 's/^/  /' || echo "  none / not supported on this tier"
+
+  hdr "Legacy direct management API access"
+  get tenant/access --query "{enabled:properties.enabled}" -o table || true
+
+  hdr "Policies with what look like literal secrets (global, product, API level)"
+  pat='password|secret|authorization|bearer|api[-_]?key|sig=|SharedAccessSignature|client_secret|x-functions-key|Ocp-Apim-Subscription-Key'
+  scan() {
+    local where="$1" path="$2" xml
+    xml="$(get "$path?format=rawxml" --query properties.value -o tsv 2>/dev/null)" || return 0
+    grep -inE "$pat" <<<"$xml" | grep -v '{{' | sed "s|^|  [$where] line |" || true
+  }
+  scan global policies/policy
+  for p in $(get products --query "value[].name" -o tsv); do scan "product:$p" "products/$p/policies/policy"; done
+  for a in $(get apis --query "value[].name" -o tsv); do scan "api:$a" "apis/$a/policies/policy"; done
+  echo "  (Operation-level policies are not scanned. Check them if you use them.)"
+  ;;
+
+kv-refresh)
+  for id in $(get namedValues --query "value[?properties.keyVault].name" -o tsv); do
+    echo "refresh named value: $id"; post "namedValues/$id/refreshSecret" -o none
+  done
+  for id in $(get certificates --query "value[?properties.keyVault].name" -o tsv); do
+    echo "refresh certificate: $id"; post "certificates/$id/refreshSecret" -o none
+  done
+  echo "Done. Check: get namedValues ... properties.keyVault.lastStatus"
+  ;;
+
+subs-primary|subs-secondary)
+  which="Primary"; [[ "$CMD" == subs-secondary ]] && which="Secondary"
+  ids="$(get subscriptions --query "value[].name" -o tsv)"
+  echo "Will regenerate the ${which} key on $(wc -w <<<"$ids") subscriptions:"; echo "$ids" | sed 's/^/  /'
+  confirm "Callers moved off the ${which,,} key?" || exit 1
+  for id in $ids; do echo "regen $which: $id"; post "subscriptions/$id/regenerate${which}Key" -o none; done
+  ;;
+
+mgmt-keys)
+  confirm "Regenerate direct management API + git access keys?" || exit 1
+  for k in Primary Secondary; do
+    post "tenant/access/regenerate${k}Key" -o none && echo "management API ${k} key regenerated"
+    post "tenant/gitAccess/regenerate${k}Key" -o none && echo "git access ${k} key regenerated"
+  done
+  if confirm "Disable direct management API access (recommended unless you use it)?"; then
+    az rest --method patch --url "$(url tenant/access)" --headers "If-Match=*" \
+      --body '{"properties":{"enabled":false}}' -o none && echo "direct management API disabled"
+  fi
+  ;;
+
+gateway-keys)
+  gws="$(get gateways --query "value[].name" -o tsv 2>/dev/null || true)"
+  [[ -n "$gws" ]] || { echo "No self-hosted gateways."; exit 0; }
+  confirm "Regenerate keys for: $gws ? Running gateways need a new token afterwards." || exit 1
+  for gw in $gws; do
+    for k in primary secondary; do
+      post "gateways/$gw/regenerateKey" --body "{\"keyType\":\"$k\"}" -o none && echo "$gw: $k key regenerated"
+    done
+  done
+  echo "Now issue new tokens (Portal > Gateways > Deployment, or POST gateways/<id>/generateToken) and update the gateway's k8s secret."
+  ;;
+
+set-nv)
+  [[ -n "$ARG" ]] || { echo "usage: ... set-nv <namedValueId>"; exit 1; }
+  read -r -s -p "New value for $ARG (input hidden): " val; echo
+  az apim nv update --service-name "$SVC" -g "$RG" --subscription "$SUB" \
+    --named-value-id "$ARG" --value "$val" --secret true -o none
+  unset val; echo "updated $ARG"
+  ;;
+
+*) usage ;;
+esac
